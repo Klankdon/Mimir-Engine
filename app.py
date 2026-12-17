@@ -6,6 +6,8 @@ import logging
 import httpx
 import asyncio
 import aiosqlite
+import re
+import hashlib
 from datetime import datetime
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, HTTPException, status, Depends
@@ -377,6 +379,47 @@ async def execute_raw_sql(request: Request):
                 return {"status": "success", "message": f"Query executed successfully: {status_tag}"}
         except Exception as e:
             return {"status": "error", "message": str(e)}
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_CHANNEL_BLOCK_RE = re.compile(
+    r"<\|?channel\|?>\s*(?:final|analysis|thought|commentary)?\s*<\|?channel\|?>",
+    re.IGNORECASE,
+)
+_STRAY_TAGS_RE = re.compile(r"(?:</?think>|<\|?channel\|?>)", re.IGNORECASE)
+
+def sanitize_llm_output(text: str) -> str:
+    if not text:
+        return ""
+    text = _THINK_BLOCK_RE.sub("", text)
+    text = _CHANNEL_BLOCK_RE.sub("", text)
+    text = _STRAY_TAGS_RE.sub("", text)
+    return text.strip()
+
+def resolve_session_ids(request: Request, payload: dict) -> tuple[str, str]:
+    # 1. Explicit headers or OpenAI 'user' field
+    parent_id = (
+        request.headers.get("x-parent-id")
+        or payload.get("user")
+    )
+    session_id = request.headers.get("x-session-id") or parent_id
+
+    # 2. Auto-isolate by system prompt hash if the client (e.g. AgnAIstic) sends neither
+    if not parent_id:
+        messages = payload.get("messages", [])
+        sys_msg = next(
+            (m.get("content", "") for m in messages if m.get("role") == "system"),
+            ""
+        )
+        if isinstance(sys_msg, str) and sys_msg.strip():
+            # Hash the first 500 chars of the system prompt so minor dynamic suffixes don't split the bucket
+            digest = hashlib.sha256(sys_msg.strip()[:500].encode("utf-8")).hexdigest()[:12]
+            parent_id = f"agna_{digest}"
+            session_id = session_id or parent_id
+        else:
+            parent_id = "default_session"
+            session_id = "default_session"
+
+    return parent_id, session_id
 
 @app.post("/v1/chat/completions")
 async def proxy_chat_completions(request: Request, credentials: HTTPAuthorizationCredentials = Depends(verify_proxy_key)):
