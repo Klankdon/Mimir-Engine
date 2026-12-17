@@ -558,22 +558,22 @@ async def proxy_chat_completions(request: Request, credentials: HTTPAuthorizatio
                                 except Exception:
                                     pass
 
-               clean_text = sanitize_llm_output(full_response_text)
-               if clean_text and target_role == "chat":
-                   doc_id = str(uuid.uuid4())
-                   text_id = f"msg_{int(datetime.now().timestamp())}"
-                   embedding = await generate_embedding(clean_text)
+                clean_text = sanitize_llm_output(full_response_text)
+                if clean_text and target_role == "chat":
+                    doc_id = str(uuid.uuid4())
+                    text_id = f"msg_{int(datetime.now().timestamp())}"
+                    embedding = await generate_embedding(clean_text)
 
-                   await save_memory_chunk(
-                       doc_id=doc_id,
-                       parent_id=parent_id,
-                       session_id=session_id,
-                       persona="Assistant",
-                       text_id=text_id,
-                       content=clean_text,
-                       embedding=embedding,
-                       metadata={"source_model": active_model, "role": target_role}
-                   )
+                    await save_memory_chunk(
+                        doc_id=doc_id,
+                        parent_id=parent_id,
+                        session_id=session_id,
+                        persona="Assistant",
+                        text_id=text_id,
+                        content=clean_text,
+                        embedding=embedding,
+                        metadata={"source_model": active_model, "role": target_role}
+                    )
             except Exception as e:
                 if retry_count >= MAX_RETRIES or (isinstance(e, HTTPException) and e.status_code < 400):
                     # Yield the actual error so the UI shows it instead of hanging
