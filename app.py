@@ -501,7 +501,7 @@ async def proxy_chat_completions(request: Request, credentials: HTTPAuthorizatio
         # Prevent sending internal slugs like "mimir-proxy" directly to OpenRouter
         payload["model"] = "gpt-4o-mini" # or an OpenRouter free default like "google/gemma-2-9b-it:free"
 
-    session_id = payload.get("user", "default_session")
+    parent_id, session_id = resolve_session_ids(request, payload)
     if not payload.get("model"):
         payload["model"] = "gpt-4o-mini"
     
@@ -558,21 +558,22 @@ async def proxy_chat_completions(request: Request, credentials: HTTPAuthorizatio
                                 except Exception:
                                     pass
 
-                if full_response_text.strip() and target_role == "chat":
-                    doc_id = str(uuid.uuid4())
-                    text_id = f"msg_{int(datetime.now().timestamp())}"
-                    embedding = await generate_embedding(full_response_text)
-                    
-                    await save_memory_chunk(
-                        doc_id=doc_id,
-                        parent_id=session_id,
-                        session_id=session_id,
-                        persona="Assistant",
-                        text_id=text_id,
-                        content=full_response_text,
-                        embedding=embedding,
-                        metadata={"source_model": active_model, "role": target_role}
-                    )
+               clean_text = sanitize_llm_output(full_response_text)
+               if clean_text and target_role == "chat":
+                   doc_id = str(uuid.uuid4())
+                   text_id = f"msg_{int(datetime.now().timestamp())}"
+                   embedding = await generate_embedding(clean_text)
+
+                   await save_memory_chunk(
+                       doc_id=doc_id,
+                       parent_id=parent_id,
+                       session_id=session_id,
+                       persona="Assistant",
+                       text_id=text_id,
+                       content=clean_text,
+                       embedding=embedding,
+                       metadata={"source_model": active_model, "role": target_role}
+                   )
             except Exception as e:
                 if retry_count >= MAX_RETRIES or (isinstance(e, HTTPException) and e.status_code < 400):
                     # Yield the actual error so the UI shows it instead of hanging
