@@ -3,8 +3,9 @@ from dotenv import load_dotenv; load_dotenv()
 import os
 import json
 import logging
+import asyncio
 from datetime import datetime
-from typing import Optional, Dict, Any
+from typing import Optional
 import asyncpg
 
 logger = logging.getLogger("mimir-db")
@@ -16,7 +17,7 @@ DB_USER = os.getenv("DB_USER", "mimir_user")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "mimir_secret_password")
 
 DATABASE_URL = os.getenv(
-    "DATABASE_URL", 
+    "DATABASE_URL",
     f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 )
 
@@ -24,15 +25,20 @@ STORAGE_DIR = os.path.join(os.getcwd(), "storage", "docids")
 db_pool: Optional[asyncpg.Pool] = None
 
 
+def _write_text_file(file_path: str, content: str) -> None:
+    with open(file_path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
 async def init_db_and_storage():
     """
-    Initializes storage directory, creates connection pool, 
+    Initializes storage directory, creates connection pool,
     and sets up database schema + pgvector extensions on app startup.
     """
     global db_pool
-    
+
     os.makedirs(STORAGE_DIR, exist_ok=True)
-    
+
     try:
         db_pool = await asyncpg.create_pool(
             dsn=DATABASE_URL,
@@ -46,10 +52,8 @@ async def init_db_and_storage():
         raise e
 
     async with db_pool.acquire() as conn:
-        # 1. Enable vector extension for pgvector
         await conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
 
-        # 2. Vector memory table & indexes (Strictly Memory-Focused)
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS memory_db (
                 doc_id          VARCHAR(64) PRIMARY KEY,
@@ -72,27 +76,28 @@ async def init_db_and_storage():
 
 
 async def save_memory_chunk(
-    doc_id: str, 
-    parent_id: str, 
-    session_id: str, 
-    persona: str, 
-    text_id: str, 
-    content: str, 
-    embedding: list[float], 
+    doc_id: str,
+    parent_id: str,
+    session_id: str,
+    persona: str,
+    text_id: str,
+    content: str,
+    embedding: list[float],
     metadata: dict = None
 ):
-    """Saves text file to disk and inserts vector record into memory_db."""
+    """Saves text file to disk (using unique doc_id) and inserts vector record into memory_db."""
     if not db_pool:
         raise RuntimeError("Database pool is not initialized.")
 
-    file_path = os.path.join(STORAGE_DIR, f"{text_id}.txt")
-    with open(file_path, "w", encoding="utf-8") as f:
-        f.write(content)
+    # Use doc_id as the filename to guarantee zero collisions across rapid writes
+    file_path = os.path.join(STORAGE_DIR, f"{doc_id}.txt")
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, _write_text_file, file_path, content)
 
     async with db_pool.acquire() as conn:
         now = datetime.now()
         vector_str = f"[{','.join(map(str, embedding))}]" if embedding else None
-        
+
         insert_query = """
         INSERT INTO memory_db (
             doc_id, parent_id, session_id, persona, text_id,
@@ -117,9 +122,9 @@ async def query_similar_memories(session_id: str, query_embedding: list[float], 
 
     async with db_pool.acquire() as conn:
         vector_str = f"[{','.join(map(str, query_embedding))}]"
-        
+
         query = """
-        SELECT doc_id, text_id, content, (1 - (embedding <=> $1::vector)) AS similarity
+        SELECT doc_id, text_id, persona, content, (1 - (embedding <=> $1::vector)) AS similarity
         FROM memory_db
         WHERE session_id = $2
         ORDER BY embedding <=> $1::vector ASC
