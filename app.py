@@ -2,6 +2,8 @@ from dotenv import load_dotenv; load_dotenv()
 import os
 import json
 import uuid
+import base64
+import struct
 import logging
 import httpx
 import asyncio
@@ -10,7 +12,8 @@ import re
 import hashlib
 from datetime import datetime
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, HTTPException, status, Depends
+from typing import Tuple, Optional
+from fastapi import FastAPI, Request, HTTPException, status, Depends, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -27,6 +30,9 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("mimir-proxy")
 
 SYSTEM_DB_PATH = os.getenv("SYSTEM_DB_PATH", os.path.join(os.getcwd(), "system.db"))
+AVATAR_DIR = os.path.join(os.getcwd(), "storage", "avatars")
+os.makedirs(AVATAR_DIR, exist_ok=True)
+
 http_client: httpx.AsyncClient = None
 log_clients = set()
 
@@ -49,6 +55,8 @@ MODEL_ROLE_MAP = {
 async def get_system_db():
     async with aiosqlite.connect(SYSTEM_DB_PATH) as conn:
         conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA journal_mode = WAL;")
+        await conn.execute("PRAGMA busy_timeout = 5000;")
         await conn.execute("PRAGMA foreign_keys = ON;")
         yield conn
 
@@ -100,15 +108,35 @@ async def init_system_db():
         # ── Characters, Conversations & Transcript Messages ─────────────────
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS characters (
-                id            TEXT PRIMARY KEY,
-                name          TEXT NOT NULL,
-                avatar_url    TEXT,
-                system_prompt TEXT NOT NULL,
-                greeting      TEXT DEFAULT 'Hello.',
-                description   TEXT DEFAULT '',
-                created_at    TEXT DEFAULT (DATETIME('now'))
+                id                        TEXT PRIMARY KEY,
+                name                      TEXT NOT NULL,
+                avatar_url                TEXT,
+                system_prompt             TEXT NOT NULL,
+                greeting                  TEXT DEFAULT 'Hello.',
+                description               TEXT DEFAULT '',
+                personality               TEXT DEFAULT '',
+                scenario                  TEXT DEFAULT '',
+                mes_example               TEXT DEFAULT '',
+                post_history_instructions TEXT DEFAULT '',
+                tags_json                 TEXT DEFAULT '[]',
+                raw_card_json             TEXT DEFAULT '{}',
+                created_at                TEXT DEFAULT (DATETIME('now'))
             );
         """)
+        # Safe migrations for pre-existing characters tables
+        for col_def in (
+            "personality TEXT DEFAULT ''",
+            "scenario TEXT DEFAULT ''",
+            "mes_example TEXT DEFAULT ''",
+            "post_history_instructions TEXT DEFAULT ''",
+            "tags_json TEXT DEFAULT '[]'",
+            "raw_card_json TEXT DEFAULT '{}'",
+        ):
+            try:
+                await conn.execute(f"ALTER TABLE characters ADD COLUMN {col_def};")
+            except Exception:
+                pass
+
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS conversations (
                 id            TEXT PRIMARY KEY,
@@ -130,8 +158,35 @@ async def init_system_db():
                 FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
             );
         """)
+        # ── Worldbooks / Lorebooks ──────────────────────────────────────────
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS lorebooks (
+                id          TEXT PRIMARY KEY,
+                name        TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                scope       TEXT DEFAULT 'global' CHECK(scope IN ('global', 'character', 'world')),
+                owner_id    TEXT,
+                created_at  TEXT DEFAULT (DATETIME('now'))
+            );
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS lorebook_entries (
+                id              TEXT PRIMARY KEY,
+                lorebook_id     TEXT NOT NULL,
+                keys_json       TEXT NOT NULL DEFAULT '[]',
+                secondary_keys  TEXT DEFAULT '[]',
+                content         TEXT NOT NULL,
+                comment         TEXT DEFAULT '',
+                enabled         INTEGER DEFAULT 1,
+                constant        INTEGER DEFAULT 0,
+                insertion_order INTEGER DEFAULT 100,
+                created_at      TEXT DEFAULT (DATETIME('now')),
+                FOREIGN KEY(lorebook_id) REFERENCES lorebooks(id) ON DELETE CASCADE
+            );
+        """)
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_conversations_c ON conversations(character_id, updated_at DESC);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_lorebook_entries_lb ON lorebook_entries(lorebook_id, enabled);")
         await conn.commit()
 
     directives = scan_directives_directory("directives")
@@ -176,7 +231,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Mimir Engine // Middleware Proxy",
-    version="2.3.1",
+    version="2.3.2",
     lifespan=lifespan
 )
 
@@ -197,6 +252,93 @@ async def verify_proxy_key(credentials: HTTPAuthorizationCredentials = Depends(H
                 detail="Invalid or missing Mimir proxy API key",
             )
     return credentials
+
+# ── Character Card PNG/JSON Helpers (SillyTavern V1/V2/V3) ──────────────────
+def extract_chara_from_png(png_bytes: bytes) -> Optional[dict]:
+    """Reads PNG tEXt chunks for 'ccv3' or 'chara' without requiring Pillow."""
+    if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("Not a valid PNG file.")
+
+    offset = 8
+    found = {}
+
+    while offset + 8 <= len(png_bytes):
+        length = struct.unpack(">I", png_bytes[offset:offset + 4])[0]
+        chunk_type = png_bytes[offset + 4:offset + 8]
+        data_start = offset + 8
+        data_end = data_start + length
+        chunk_data = png_bytes[data_start:data_end]
+        offset = data_end + 4  # skip CRC
+
+        if chunk_type == b"tEXt" and b"\x00" in chunk_data:
+            keyword, value = chunk_data.split(b"\x00", 1)
+            key = keyword.decode("latin-1").lower()
+            if key in ("chara", "ccv3"):
+                decoded = base64.b64decode(value).decode("utf-8", errors="replace")
+                found[key] = json.loads(decoded)
+        elif chunk_type == b"IEND":
+            break
+
+    return found.get("ccv3") or found.get("chara")
+
+def normalize_st_card(raw: dict) -> Tuple[dict, list[dict]]:
+    """Normalizes V1, V2, or V3 SillyTavern/AgnAI character JSON."""
+    data = raw.get("data", raw)
+
+    character = {
+        "name": (data.get("name") or "Unnamed Character").strip(),
+        "description": data.get("description") or "",
+        "personality": data.get("personality") or "",
+        "scenario": data.get("scenario") or "",
+        "greeting": data.get("first_mes") or data.get("greeting") or "Hello.",
+        "mes_example": data.get("mes_example") or "",
+        "system_prompt": data.get("system_prompt") or data.get("systemPrompt") or "",
+        "post_history_instructions": data.get("post_history_instructions") or "",
+        "tags": data.get("tags") or [],
+        "raw_card": raw,
+    }
+
+    if not character["system_prompt"].strip():
+        parts = []
+        if character["description"]:
+            parts.append(character["description"].strip())
+        if character["personality"]:
+            parts.append(f"Personality: {character['personality'].strip()}")
+        if character["scenario"]:
+            parts.append(f"Scenario: {character['scenario'].strip()}")
+        character["system_prompt"] = "\n\n".join(parts)
+
+    lore_entries = []
+    book = data.get("character_book") or {}
+    raw_entries = book.get("entries") or []
+    entries_iter = raw_entries.values() if isinstance(raw_entries, dict) else raw_entries
+    for entry in entries_iter:
+        if not isinstance(entry, dict):
+            continue
+        content = (entry.get("content") or "").strip()
+        if not content:
+            continue
+        lore_entries.append({
+            "keys": entry.get("keys") or entry.get("key") or [],
+            "secondary_keys": entry.get("secondary_keys") or entry.get("keysecondary") or [],
+            "content": content,
+            "comment": entry.get("comment") or entry.get("name") or "",
+            "enabled": 1 if entry.get("enabled", True) else 0,
+            "constant": 1 if entry.get("constant", False) else 0,
+            "insertion_order": int(entry.get("insertion_order", entry.get("order", 100))),
+        })
+
+    return character, lore_entries
+
+def apply_macros(text: str, char_name: str, user_name: str = "User") -> str:
+    if not text:
+        return text
+    return (
+        text.replace("{{char}}", char_name)
+            .replace("{{CHAR}}", char_name)
+            .replace("{{user}}", user_name)
+            .replace("{{USER}}", user_name)
+    )
 
 @app.get("/api/logs/stream")
 async def stream_logs(request: Request):
@@ -419,7 +561,14 @@ async def execute_raw_sql(
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
-# ── Characters ──────────────────────────────────────────────────────────────
+# ── Characters & Card Importer ──────────────────────────────────────────────
+@app.get("/api/avatars/{filename}")
+async def get_avatar(filename: str):
+    path = os.path.join(AVATAR_DIR, os.path.basename(filename))
+    if not os.path.exists(path):
+        raise HTTPException(404, "Avatar not found")
+    return FileResponse(path)
+
 @app.get("/api/characters")
 async def list_characters():
     async with get_system_db() as conn:
@@ -434,8 +583,12 @@ async def create_character(request: Request):
     char_id = str(uuid.uuid4())
     async with get_system_db() as conn:
         await conn.execute("""
-            INSERT INTO characters (id, name, avatar_url, system_prompt, greeting, description)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO characters (
+                id, name, avatar_url, system_prompt, greeting, description,
+                personality, scenario, mes_example, post_history_instructions,
+                tags_json, raw_card_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             char_id,
             data["name"],
@@ -443,9 +596,139 @@ async def create_character(request: Request):
             data["systemPrompt"],
             data.get("greeting", "Hello."),
             data.get("description", ""),
+            data.get("personality", ""),
+            data.get("scenario", ""),
+            data.get("mesExample", ""),
+            data.get("postHistoryInstructions", ""),
+            json.dumps(data.get("tags", [])),
+            json.dumps(data),
         ))
         await conn.commit()
     return {"status": "success", "id": char_id}
+
+@app.post("/api/characters/import")
+async def import_character_card(
+    file: UploadFile = File(None),
+    payload_json: str = Form(None),
+):
+    raw_card = None
+    avatar_url = None
+    char_id = str(uuid.uuid4())
+
+    if file is not None:
+        raw_bytes = await file.read()
+        filename = (file.filename or "").lower()
+
+        if filename.endswith(".png") or raw_bytes.startswith(b"\x89PNG"):
+            try:
+                raw_card = extract_chara_from_png(raw_bytes)
+            except Exception as e:
+                raise HTTPException(400, f"Failed to parse PNG card: {e}")
+            if not raw_card:
+                raise HTTPException(400, "No 'chara' or 'ccv3' metadata found in PNG.")
+            avatar_path = os.path.join(AVATAR_DIR, f"{char_id}.png")
+            with open(avatar_path, "wb") as f:
+                f.write(raw_bytes)
+            avatar_url = f"/api/avatars/{char_id}.png"
+        elif filename.endswith(".json"):
+            raw_card = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        else:
+            raise HTTPException(400, "Unsupported file type. Upload a .png or .json card.")
+    elif payload_json:
+        raw_card = json.loads(payload_json)
+    else:
+        raise HTTPException(400, "Provide a PNG/JSON file or form JSON.")
+
+    char, lore_entries = normalize_st_card(raw_card)
+
+    async with get_system_db() as conn:
+        await conn.execute("""
+            INSERT INTO characters (
+                id, name, avatar_url, system_prompt, greeting, description,
+                personality, scenario, mes_example, post_history_instructions,
+                tags_json, raw_card_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            char_id,
+            char["name"],
+            avatar_url,
+            char["system_prompt"],
+            char["greeting"],
+            char["description"],
+            char["personality"],
+            char["scenario"],
+            char["mes_example"],
+            char["post_history_instructions"],
+            json.dumps(char["tags"]),
+            json.dumps(char["raw_card"]),
+        ))
+
+        created_lorebook_id = None
+        if lore_entries:
+            created_lorebook_id = str(uuid.uuid4())
+            await conn.execute("""
+                INSERT INTO lorebooks (id, name, description, scope, owner_id)
+                VALUES (?, ?, ?, 'character', ?)
+            """, (
+                created_lorebook_id,
+                f"{char['name']} Lorebook",
+                "Imported from character card.",
+                char_id,
+            ))
+
+            for entry in lore_entries:
+                entry_id = str(uuid.uuid4())
+                await conn.execute("""
+                    INSERT INTO lorebook_entries (
+                        id, lorebook_id, keys_json, secondary_keys,
+                        content, comment, enabled, constant, insertion_order
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    entry_id,
+                    created_lorebook_id,
+                    json.dumps(entry["keys"]),
+                    json.dumps(entry["secondary_keys"]),
+                    entry["content"],
+                    entry["comment"],
+                    entry["enabled"],
+                    entry["constant"],
+                    entry["insertion_order"],
+                ))
+        await conn.commit()
+
+    # Vectorize embedded lorebook entries into memory_db
+    if lore_entries and created_lorebook_id:
+        embeddings = await asyncio.gather(*(generate_embedding(e["content"]) for e in lore_entries))
+        save_tasks = []
+        for entry, emb in zip(lore_entries, embeddings):
+            doc_id = str(uuid.uuid4())
+            save_tasks.append(save_memory_chunk(
+                doc_id=doc_id,
+                parent_id=char_id,
+                session_id=f"lore_{created_lorebook_id}",
+                persona="Lorebook",
+                text_id=doc_id,
+                content=entry["content"],
+                embedding=emb,
+                metadata={
+                    "type": "lore",
+                    "lorebook_id": created_lorebook_id,
+                    "keys": entry["keys"],
+                    "constant": bool(entry["constant"]),
+                },
+            ))
+        await asyncio.gather(*save_tasks)
+
+    return {
+        "status": "success",
+        "id": char_id,
+        "name": char["name"],
+        "avatarUrl": avatar_url,
+        "lorebookId": created_lorebook_id,
+        "loreEntriesImported": len(lore_entries),
+    }
 
 @app.get("/api/characters/{char_id}")
 async def get_character(char_id: str):
@@ -464,6 +747,107 @@ async def delete_character(char_id: str):
         if cur.rowcount == 0:
             raise HTTPException(404, "Character not found")
     return {"status": "deleted", "id": char_id}
+
+# ── Worldbooks / Lorebooks ──────────────────────────────────────────────────
+@app.get("/api/lorebooks")
+async def list_lorebooks():
+    async with get_system_db() as conn:
+        async with conn.execute("SELECT * FROM lorebooks ORDER BY created_at DESC;") as cursor:
+            return [dict(r) for r in await cursor.fetchall()]
+
+@app.post("/api/lorebooks/import")
+async def import_lorebook_json(file: UploadFile = File(...), scope: str = Form("global"), owner_id: str = Form(None)):
+    raw_bytes = await file.read()
+    data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    lb_id = str(uuid.uuid4())
+    name = (data.get("name") or file.filename or "Imported Worldbook").strip()
+    description = data.get("description") or ""
+
+    raw_entries = data.get("entries", {})
+    entries_iter = raw_entries.values() if isinstance(raw_entries, dict) else raw_entries
+    lore_entries = []
+    for entry in entries_iter:
+        if not isinstance(entry, dict):
+            continue
+        content = (entry.get("content") or "").strip()
+        if not content:
+            continue
+        lore_entries.append({
+            "keys": entry.get("keys") or entry.get("key") or [],
+            "secondary_keys": entry.get("secondary_keys") or entry.get("keysecondary") or [],
+            "content": content,
+            "comment": entry.get("comment") or entry.get("name") or "",
+            "enabled": 1 if not entry.get("disable", False) and entry.get("enabled", True) else 0,
+            "constant": 1 if entry.get("constant", False) else 0,
+            "insertion_order": int(entry.get("insertion_order", entry.get("order", 100))),
+        })
+
+    async with get_system_db() as conn:
+        await conn.execute(
+            "INSERT INTO lorebooks (id, name, description, scope, owner_id) VALUES (?, ?, ?, ?, ?);",
+            (lb_id, name, description, scope if scope in ("global", "character", "world") else "global", owner_id),
+        )
+        for entry in lore_entries:
+            await conn.execute("""
+                INSERT INTO lorebook_entries (
+                    id, lorebook_id, keys_json, secondary_keys,
+                    content, comment, enabled, constant, insertion_order
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                str(uuid.uuid4()),
+                lb_id,
+                json.dumps(entry["keys"]),
+                json.dumps(entry["secondary_keys"]),
+                entry["content"],
+                entry["comment"],
+                entry["enabled"],
+                entry["constant"],
+                entry["insertion_order"],
+            ))
+        await conn.commit()
+
+    if lore_entries:
+        embeddings = await asyncio.gather(*(generate_embedding(e["content"]) for e in lore_entries))
+        save_tasks = []
+        for entry, emb in zip(lore_entries, embeddings):
+            doc_id = str(uuid.uuid4())
+            save_tasks.append(save_memory_chunk(
+                doc_id=doc_id,
+                parent_id=owner_id or lb_id,
+                session_id=f"lore_{lb_id}",
+                persona="Lorebook",
+                text_id=doc_id,
+                content=entry["content"],
+                embedding=emb,
+                metadata={
+                    "type": "lore",
+                    "lorebook_id": lb_id,
+                    "keys": entry["keys"],
+                    "constant": bool(entry["constant"]),
+                },
+            ))
+        await asyncio.gather(*save_tasks)
+
+    return {"status": "success", "id": lb_id, "name": name, "entriesImported": len(lore_entries)}
+
+@app.get("/api/lorebooks/{lb_id}/entries")
+async def list_lorebook_entries(lb_id: str):
+    async with get_system_db() as conn:
+        async with conn.execute(
+            "SELECT * FROM lorebook_entries WHERE lorebook_id = ? ORDER BY insertion_order ASC;",
+            (lb_id,),
+        ) as cursor:
+            return [dict(r) for r in await cursor.fetchall()]
+
+@app.delete("/api/lorebooks/{lb_id}")
+async def delete_lorebook(lb_id: str):
+    async with get_system_db() as conn:
+        cur = await conn.execute("DELETE FROM lorebooks WHERE id = ?;", (lb_id,))
+        await conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Lorebook not found")
+    return {"status": "deleted", "id": lb_id}
 
 # ── Conversations ───────────────────────────────────────────────────────────
 @app.post("/api/characters/{char_id}/conversations")
@@ -663,19 +1047,21 @@ async def proxy_chat_completions(request: Request, credentials: HTTPAuthorizatio
     if not payload.get("model"):
         payload["model"] = "gpt-4o-mini"
 
-    # ── Server-enforced persona injection ───────────────────────────────────
+    # ── Server-enforced persona injection + {{char}}/{{user}} macros ────────
     char_id = request.headers.get("x-parent-id")
     if target_role == "chat" and char_id:
         async with get_system_db() as conn:
             async with conn.execute(
-                "SELECT system_prompt FROM characters WHERE id = ?;", (char_id,)
+                "SELECT name, system_prompt FROM characters WHERE id = ?;", (char_id,)
             ) as cursor:
                 char_row = await cursor.fetchone()
         if char_row:
+            user_name = request.headers.get("x-user-name") or "User"
+            resolved_prompt = apply_macros(char_row["system_prompt"], char_row["name"], user_name)
             existing = payload.get("messages", [])
             non_system = [m for m in existing if m.get("role") != "system"]
             payload["messages"] = [
-                {"role": "system", "content": char_row["system_prompt"]}
+                {"role": "system", "content": resolved_prompt}
             ] + non_system
 
     if target_role == "chat":
@@ -733,7 +1119,6 @@ async def proxy_chat_completions(request: Request, credentials: HTTPAuthorizatio
                     success = True
                     async for chunk in response.aiter_bytes():
                         yield chunk
-                        # Byte-buffer line splitting prevents UTF-8 split corruption
                         byte_buffer += chunk
                         while b"\n" in byte_buffer:
                             raw_line, byte_buffer = byte_buffer.split(b"\n", 1)
@@ -747,7 +1132,6 @@ async def proxy_chat_completions(request: Request, credentials: HTTPAuthorizatio
                                 except Exception:
                                     pass
 
-                    # Flush any remaining trailing bytes in the buffer
                     if byte_buffer:
                         line = byte_buffer.decode("utf-8", errors="replace").strip()
                         if line.startswith("data: ") and line != "data: [DONE]":
@@ -762,7 +1146,6 @@ async def proxy_chat_completions(request: Request, credentials: HTTPAuthorizatio
                 if success and target_role == "chat":
                     clean_assistant = sanitize_llm_output(full_response_text)
 
-                    # Embed both sides concurrently
                     embed_tasks = [
                         generate_embedding(clean_user) if clean_user else asyncio.sleep(0, result=None),
                         generate_embedding(clean_assistant) if clean_assistant else asyncio.sleep(0, result=None),
