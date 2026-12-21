@@ -4,6 +4,11 @@ import uuid
 import aiosqlite
 from contextlib import asynccontextmanager
 
+import logging
+from importers import scan_directives_directory
+
+logger = logging.getLogger("mimir-system-db")
+
 SYSTEM_DB_PATH = os.getenv("SYSTEM_DB_PATH", os.path.join(os.getcwd(), "system.db"))
 
 
@@ -184,3 +189,25 @@ async def init_system_db():
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_lorebook_entries_lb ON lorebook_entries(lorebook_id, enabled);")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_characters_type ON characters(card_type);")
         await conn.commit()
+        
+    directives = scan_directives_directory("directives")
+    if directives:
+        async with get_system_db() as conn:
+            for d in directives:
+                await conn.execute("""
+                    INSERT INTO agents (id, name, role, status, description, config)
+                    VALUES (?, ?, ?, 'idle', ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        role = excluded.role,
+                        description = excluded.description,
+                        config = excluded.config;
+                """, (
+                    d["id"],
+                    d["name"],
+                    d["role"],
+                    d["description"],
+                    json.dumps(d["config"])
+                ))
+            await conn.commit()
+        logger.info(f"Successfully synced {len(directives)} agent directives from /directives into system.db")
